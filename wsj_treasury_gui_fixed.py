@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Desktop GUI for the WSJ Treasury / Barchart Futures scraper."""
+"""Desktop GUI for the WSJ Treasury scraper."""
 
 from __future__ import annotations
 
@@ -34,15 +34,57 @@ except Exception as exc:
 else:
     _import_error = None
 
-# matplotlib — optional, chart tab is disabled if not installed
-try:
-    import matplotlib
-    matplotlib.use("TkAgg")
-    from matplotlib.figure import Figure
-    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
-    _MPL = True
-except ImportError:
-    _MPL = False
+# matplotlib — auto-install if missing, then import
+def _ensure_matplotlib() -> bool:
+    """Try to import matplotlib. If missing, install it silently then retry."""
+    global Figure, FigureCanvasTkAgg, NavigationToolbar2Tk
+    try:
+        import matplotlib
+        matplotlib.use("TkAgg")
+        from matplotlib.figure import Figure as _Fig
+        from matplotlib.backends.backend_tkagg import (
+            FigureCanvasTkAgg as _Canvas,
+            NavigationToolbar2Tk as _Toolbar,
+        )
+        Figure              = _Fig
+        FigureCanvasTkAgg   = _Canvas
+        NavigationToolbar2Tk = _Toolbar
+        return True
+    except ImportError:
+        pass
+
+    # Not installed — try pip install silently
+    try:
+        import subprocess
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "matplotlib", "--quiet"],
+            capture_output=True, timeout=120,
+        )
+    except Exception:
+        return False
+
+    # Retry after install
+    try:
+        import matplotlib
+        matplotlib.use("TkAgg")
+        from matplotlib.figure import Figure as _Fig
+        from matplotlib.backends.backend_tkagg import (
+            FigureCanvasTkAgg as _Canvas,
+            NavigationToolbar2Tk as _Toolbar,
+        )
+        Figure              = _Fig
+        FigureCanvasTkAgg   = _Canvas
+        NavigationToolbar2Tk = _Toolbar
+        return True
+    except Exception:
+        return False
+
+# Placeholders so names exist even if matplotlib fails
+Figure = None
+FigureCanvasTkAgg = None
+NavigationToolbar2Tk = None
+
+_MPL = _ensure_matplotlib()
 
 def _ensure_playwright_chromium(log_fn=None) -> bool:
     """
@@ -81,11 +123,9 @@ def _ensure_playwright_chromium(log_fn=None) -> bool:
 
 
 WSJ_URL      = "https://www.wsj.com/market-data/bonds/treasuries#treasuryB"
-BARCHART_URL = "https://www.barchart.com/futures/financials?viewName=main"
 SOURCE_WSJ      = "WSJ Treasuries"
-SOURCE_BARCHART = "Barchart Futures"
 SOURCE_MARKET   = "Market Data (Yahoo/FRED)"
-SOURCES = [SOURCE_WSJ, SOURCE_BARCHART, SOURCE_MARKET]
+SOURCES = [SOURCE_WSJ, SOURCE_MARKET]
 
 # Columns to skip as chart series (used as X axis or non-numeric)
 _SKIP_COLS = {"Maturity", "Article Date", "Last Payment Date", "Symbol",
@@ -108,12 +148,13 @@ class TreasuryApp(Tk):
         self._last_reference_date = ""    # stored after each WSJ scrape for chart title
         self.status_var    = StringVar(value="Ready.")
 
+        # Redraw the WSJ chart title whenever Delta changes (live update)
+        self.delta_var.trace_add("write", lambda *_: self.after(10, self._refresh_chart_title))
+
         self._worker: threading.Thread | None = None
         self._current_df = None
-        self._current_bc_df = None
         self._current_mkt_df = None
         self._chart_vars: dict[str, BooleanVar] = {}      # WSJ column → checkbox var
-        self._chart_bc_vars: dict[str, BooleanVar] = {}   # Barchart series → checkbox var
         self._chart_mkt_vars: dict[str, BooleanVar] = {}  # Market data series → checkbox var
 
         # Persist API key across sessions via a simple file
@@ -147,7 +188,7 @@ class TreasuryApp(Tk):
             ttk.Radiobutton(src_frame, text=src, variable=self.source_var,
                             value=src, command=self._on_source_changed).pack(side=LEFT, padx=(0, 16))
 
-        # ── WSJ / Barchart fields ──────────────────────────────────────────────
+        # ── WSJ fields ────────────────────────────────────────────────────────
         self._ref_label = Label(top, text="Reference date (YYYY-MM-DD)")
         self._ref_label.grid(row=1, column=0, sticky="w", pady=(0, 4))
         self._ref_entry = Entry(top, textvariable=self.reference_var)
@@ -295,50 +336,10 @@ class TreasuryApp(Tk):
             self._canvas.draw()
         else:
             Label(chart_tab,
-                  text="matplotlib is not installed.\nRun:  pip install matplotlib",
+                  text="Charts unavailable.\n\nFix: run  pip install matplotlib  then restart the app.",
                   justify="center", pady=40).pack(expand=True)
 
-        # ── Tab 3: Chart (Barchart) ─────────────────────────────────────────────
-        bc_chart_tab = Frame(self.notebook)
-        self.notebook.add(bc_chart_tab, text="Chart (Barchart)")
-
-        if _MPL:
-            # Left panel
-            bc_ctrl = Frame(bc_chart_tab, width=190)
-            bc_ctrl.pack(side=LEFT, fill=Y, padx=(8, 4), pady=8)
-            bc_ctrl.pack_propagate(False)
-
-            Label(bc_ctrl, text="Series", font=("", 10, "bold")).pack(anchor=W, pady=(0, 2))
-
-            bc_sel_row = Frame(bc_ctrl)
-            bc_sel_row.pack(anchor=W, fill=X, pady=(0, 6))
-            Button(bc_sel_row, text="Select All",   command=self._bc_select_all,   width=10).pack(side=LEFT)
-            Button(bc_sel_row, text="Deselect All", command=self._bc_deselect_all, width=10).pack(side=LEFT, padx=(4, 0))
-
-            self._bc_checkbox_frame = Frame(bc_ctrl)
-            self._bc_checkbox_frame.pack(fill=X, anchor=W)
-
-            Button(bc_ctrl, text="Update chart", command=self._draw_bc_chart,
-                   width=16).pack(anchor=W, pady=(12, 0))
-
-            # Right: matplotlib canvas
-            bc_canvas_frame = Frame(bc_chart_tab)
-            bc_canvas_frame.pack(side=LEFT, fill=BOTH, expand=True, pady=8, padx=(0, 8))
-
-            self._bc_fig = Figure(figsize=(7, 4), dpi=96, tight_layout=True)
-            self._bc_ax  = self._bc_fig.add_subplot(111)
-            self._bc_canvas = FigureCanvasTkAgg(self._bc_fig, master=bc_canvas_frame)
-            self._bc_canvas.get_tk_widget().pack(fill=BOTH, expand=True)
-            NavigationToolbar2Tk(self._bc_canvas, bc_canvas_frame).pack(fill=X)
-
-            self._bc_ax.set_title("Run a Barchart scrape to populate the chart")
-            self._bc_canvas.draw()
-        else:
-            Label(bc_chart_tab,
-                  text="matplotlib is not installed.\nRun:  pip install matplotlib",
-                  justify="center", pady=40).pack(expand=True)
-
-        # ── Tab 4: Chart (Market Data) ─────────────────────────────────────────
+        # ── Tab 3: Chart (Market Data) ─────────────────────────────────────────
         mkt_chart_tab = Frame(self.notebook)
         self.notebook.add(mkt_chart_tab, text="Chart (Market Data)")
 
@@ -359,7 +360,7 @@ class TreasuryApp(Tk):
             self._mkt_ax.set_title("Select Market Data source and click Fetch Data")
             self._mkt_canvas.draw()
         else:
-            Label(mkt_chart_tab, text="Install matplotlib to see chart.\npip install matplotlib",
+            Label(mkt_chart_tab, text="Charts unavailable.\n\nFix: run  pip install matplotlib  then restart the app.",
                   justify="center").pack(expand=True)
 
         # ── Tab 5: FRED Data Preview ───────────────────────────────────────────
@@ -437,6 +438,12 @@ class TreasuryApp(Tk):
         Label(bottom, textvariable=self.status_var, anchor="w").pack(fill=X)
 
         self._log("Ready. Choose a data source, set an output file, and press Run scrape.")
+        if not _MPL:
+            self._log(
+                "⚠ matplotlib is not installed — chart tabs are disabled.\n"
+                "  Fix: open a terminal and run:  pip install matplotlib\n"
+                "  Then restart the app."
+            )
         self._on_source_changed()
 
     # ── Helpers ────────────────────────────────────────────────────────────────
@@ -476,13 +483,6 @@ class TreasuryApp(Tk):
                 self._ref_entry.grid()
                 self._delta_label.grid()
                 self._delta_entry.grid()
-            else:
-                self.url_var.set(BARCHART_URL)
-                self.output_var.set(str(HERE / "barchart_futures.xlsx"))
-                self._ref_label.grid_remove()
-                self._ref_entry.grid_remove()
-                self._delta_label.grid_remove()
-                self._delta_entry.grid_remove()
 
 
     def _set_status(self, text: str) -> None:
@@ -545,8 +545,6 @@ class TreasuryApp(Tk):
         self._log(f"─── Starting {src} ───")
         if src == SOURCE_MARKET:
             target = self._run_mkt
-        elif src == SOURCE_BARCHART:
-            target = self._run_barchart
         else:
             target = self._run_wsj
         self._worker = threading.Thread(target=target, daemon=True)
@@ -580,8 +578,12 @@ class TreasuryApp(Tk):
             df = scraper.scrape_treasuries(url)
             df = scraper.add_payment_columns(df, reference_date, delta=delta)
 
+            output = scraper.safe_output_path(output)
             output.parent.mkdir(parents=True, exist_ok=True)
             self._write_wsj_excel(df, output, delta, delta_pct, reference_date=reference_date)
+            if output.stem != Path(self.output_var.get().strip()).expanduser().stem:
+                self.after(0, lambda o=output: self._log(
+                    f"  Note: file was locked — saved as {o.name} instead."))
             self.after(0, lambda: self._log("  Regression sheet written to Sheet 2."))
 
             n = len(df)
@@ -648,8 +650,24 @@ class TreasuryApp(Tk):
             # ── Sheet 2: Regressions ──────────────────────────────────────────
             try:
                 reg_df = scraper.run_wsj_regressions(df)
-                reg_df.to_excel(writer, index=False, sheet_name="Regressions")
+                # Start at row 3 to leave room for the two header banner rows
+                reg_df.to_excel(writer, index=False, sheet_name="Regressions", startrow=2)
                 reg_ws = writer.book["Regressions"]
+
+                # Date + Delta banners
+                reg_ws["A1"] = f"WSJ Reference Date: {display_date}"
+                reg_ws.merge_cells("A1:J1")
+                reg_ws["A1"].font      = Font(bold=True, size=16, color="FFFFFF")
+                reg_ws["A1"].fill      = PatternFill("solid", fgColor="1F4E79")
+                reg_ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+                reg_ws.row_dimensions[1].height = 30
+
+                reg_ws["A2"] = f"Delta: {delta}  ({delta_pct:.4g}% yield shift)"
+                reg_ws.merge_cells("A2:J2")
+                reg_ws["A2"].font      = Font(bold=True, size=11, color="FFFFFF")
+                reg_ws["A2"].fill      = PatternFill("solid", fgColor="2E75B6")
+                reg_ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+                reg_ws.row_dimensions[2].height = 20
 
                 header_fill = PatternFill("solid", fgColor="D9E1F2")
                 bold_font   = Font(bold=True)
@@ -669,43 +687,31 @@ class TreasuryApp(Tk):
                 chart_png = scraper.build_regression_chart_image(df)
                 if chart_png is not None:
                     from openpyxl.drawing.image import Image as XLImage
-                    from openpyxl.styles import Font as XLFont
                     import io
                     chart_ws = writer.book.create_sheet("Regression Charts")
-                    chart_ws["A1"] = "Ask Yield Regression Plots"
-                    chart_ws["A1"].font = XLFont(bold=True, size=13)
+
+                    # Date + Delta banners
+                    chart_ws["A1"] = f"WSJ Reference Date: {display_date}"
+                    chart_ws.merge_cells("A1:J1")
+                    chart_ws["A1"].font      = Font(bold=True, size=16, color="FFFFFF")
+                    chart_ws["A1"].fill      = PatternFill("solid", fgColor="1F4E79")
+                    chart_ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+                    chart_ws.row_dimensions[1].height = 30
+
+                    chart_ws["A2"] = f"Delta: {delta}  ({delta_pct:.4g}% yield shift)"
+                    chart_ws.merge_cells("A2:J2")
+                    chart_ws["A2"].font      = Font(bold=True, size=11, color="FFFFFF")
+                    chart_ws["A2"].fill      = PatternFill("solid", fgColor="2E75B6")
+                    chart_ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+                    chart_ws.row_dimensions[2].height = 20
+
+                    chart_ws["A3"] = "Ask Yield Regression Plots"
+                    chart_ws["A3"].font = Font(bold=True, size=13)
                     img = XLImage(io.BytesIO(chart_png))
-                    img.anchor = "A3"
+                    img.anchor = "A5"
                     chart_ws.add_image(img)
             except Exception:
                 pass   # chart failure doesn't prevent saving
-
-    # ── Barchart scrape ────────────────────────────────────────────────────────
-
-    def _run_barchart(self) -> None:
-        try:
-            url    = self.url_var.get().strip()
-            output = Path(self.output_var.get().strip()).expanduser()
-
-            self.after(0, lambda: self._log("Scraping Barchart futures table…"))
-            # Ensure Chromium is available (installs on first run if needed)
-            _ensure_playwright_chromium(log_fn=lambda m: self.after(0, lambda m=m: self._log(m)))
-            df = scraper.scrape_barchart_futures(
-                url, log=lambda m: self.after(0, lambda m=m: self._log(m)),
-            )
-
-            output.parent.mkdir(parents=True, exist_ok=True)
-            with scraper.pd.ExcelWriter(output, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False, sheet_name="Barchart Futures")
-
-            n = len(df)
-            self.after(0, lambda: self._update_preview(df, is_wsj=False))
-            self.after(0, lambda: self._log(f"✓ Saved {n} rows → {output.resolve()}"))
-            self.after(0, lambda: self._set_status(f"Done — {n} rows saved to {output.name}"))
-        except Exception as exc:
-            tb = traceback.format_exc()
-            self.after(0, lambda: self._log(tb))
-            self.after(0, lambda: self._set_status("Failed — see log for details."))
 
     # ── Preview & Chart ────────────────────────────────────────────────────────
 
@@ -729,10 +735,6 @@ class TreasuryApp(Tk):
         if _MPL and is_wsj:
             self._rebuild_chart_controls(df)
             self._draw_chart()
-        elif _MPL and not is_wsj:
-            self._current_bc_df = df
-            self._rebuild_bc_chart_controls(df)
-            self._draw_bc_chart()
 
     def _rebuild_chart_controls(self, df) -> None:
         """Rebuild the series checkboxes and X-axis dropdown from the new dataframe."""
@@ -775,73 +777,20 @@ class TreasuryApp(Tk):
             var.set(False)
         self._draw_chart()
 
-    # ── Barchart select / deselect all ─────────────────────────────────────────
-    def _bc_select_all(self) -> None:
-        for var in self._chart_bc_vars.values():
-            var.set(True)
-        self._draw_bc_chart()
-
-    def _bc_deselect_all(self) -> None:
-        for var in self._chart_bc_vars.values():
-            var.set(False)
-        self._draw_bc_chart()
-
-    def _rebuild_bc_chart_controls(self, df) -> None:
-        """Rebuild Barchart series checkboxes — Latest and Change only."""
-        for widget in self._bc_checkbox_frame.winfo_children():
-            widget.destroy()
-        self._chart_bc_vars.clear()
-
-        for col in ("Latest", "Change"):
-            if col in df.columns:
-                var = BooleanVar(value=True)
-                self._chart_bc_vars[col] = var
-                ttk.Checkbutton(self._bc_checkbox_frame, text=col, variable=var,
-                                command=self._draw_bc_chart).pack(anchor=W)
-
-    def _draw_bc_chart(self) -> None:
-        """Draw a line chart of Latest / Change by Contract Name."""
-        if not _MPL or self._current_bc_df is None:
+    def _refresh_chart_title(self) -> None:
+        """Update just the chart title when Delta changes, without re-plotting data."""
+        if not _MPL or self._current_df is None:
             return
-
-        import pandas as pd
-
-        df = self._current_bc_df.copy()
-        selected = [col for col, var in self._chart_bc_vars.items() if var.get()]
-
-        self._bc_ax.clear()
-
-        if not selected:
-            self._bc_ax.set_title("No series selected")
-            self._bc_canvas.draw()
-            return
-
-        # Use Contract Name as X labels, fall back to Symbol
-        if "Contract Name" in df.columns:
-            labels = df["Contract Name"].astype(str).tolist()
-        elif "Symbol" in df.columns:
-            labels = df["Symbol"].astype(str).tolist()
-        else:
-            labels = [str(i) for i in range(len(df))]
-
-        x = range(len(labels))
-
-        for col in selected:
-            y_vals = pd.to_numeric(df[col], errors="coerce")
-            self._bc_ax.plot(list(x), y_vals.tolist(), marker="o",
-                             markersize=5, linewidth=1.5, label=col)
-
-        self._bc_ax.set_xticks(list(x))
-        self._bc_ax.set_xticklabels(labels, rotation=40, ha="right", fontsize=8)
-        self._bc_ax.axhline(0, color="black", linewidth=0.6, linestyle="--")
-        self._bc_ax.set_title("Barchart Futures — Latest & Change")
-        self._bc_ax.set_ylabel("Price (decimal)")
-        self._bc_ax.legend(fontsize=9)
-        self._bc_ax.grid(True, linestyle="--", alpha=0.4)
-        self._bc_fig.tight_layout()
-        self._bc_canvas.draw()
-        # Switch to barchart chart tab
-        self.notebook.select(2)
+        try:
+            delta_val = float(self.delta_var.get().strip())
+        except ValueError:
+            return   # don't update on partial/invalid input (e.g. while typing)
+        ref = getattr(self, "_last_reference_date", "")
+        title = "WSJ Treasury Data"
+        if ref:
+            title += f"  |  Reference Date: {ref}  |  Delta: {delta_val} ({delta_val*100:.4g}%)"
+        self._ax.set_title(title, fontsize=9)
+        self._canvas.draw_idle()   # lightweight redraw — only updates the title
 
     def _draw_chart(self) -> None:
         """Redraw the matplotlib chart based on current checkbox selections."""
@@ -1014,6 +963,16 @@ class TreasuryApp(Tk):
             combined["Time"] = pd.to_datetime(combined["Time"]).dt.strftime("%Y%m%d")
 
             # Save
+            from pathlib import Path as _Path
+            if output.suffix.lower() in (".xlsx", ".xls"):
+                output = scraper.safe_output_path(output)
+            else:
+                # CSV: check write permission too
+                if output.exists():
+                    try:
+                        open(output, "r+b").close()
+                    except PermissionError:
+                        output = output.with_stem(f"{output.stem}_1")
             output.parent.mkdir(parents=True, exist_ok=True)
             combined.to_csv(output, index=False)
             n = len(combined)
