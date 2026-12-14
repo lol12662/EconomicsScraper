@@ -239,7 +239,6 @@ def bond_future_value(
     y = float(ask_yield)
 
     # Convert percentage to decimal if needed
-    y+=1
     if y > 1:
         y = y / 100.0
 
@@ -250,10 +249,9 @@ def bond_future_value(
 
     if n <= 0:
         return fv
-    if n<=2:
-        n=0
-    if n>=3:
-        n-=2
+    if n <= 2:
+        return fv   # 1- or 2-payment bonds: PV1 = face value by convention
+    n -= 2
     if abs(r) < 1e-12:
         return (c * n) + fv
 
@@ -901,7 +899,7 @@ def add_payment_columns(
     )
     df["P0"] = df["PV0"] * (1 + df["Asked Yield"] / 200) ** (df["Days Since Previous Payment"] / 182)
     df["P1"] = df["PV1"] * (1 + (df["Asked Yield"] + delta_pp) / 200) ** (df["Days Since Previous Payment"] / 182)
-    df["Simulated Return"] = (df["P1"] - df["P0"] + df["Coupon"] * 10) / df["P0"]
+    df["Simulated Return"] = -(df["P1"] - df["P0"] + df["Coupon"] * 10) / df["P0"]
     df["MACAULAY DURATION"] = df.apply(
         lambda row: macaulay_duration(
             settlement_date=reference_date,
@@ -1220,11 +1218,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         ws["A7"]  = "PV1";               ws["B7"]  = f"PV((Ask Yield+{delta_pct}%)/2, Number of Payments Until Maturity-2, Coupon Payment, 1000)"
         ws["A8"]  = "P0";                ws["B8"]  = "PV0 * (1+Asked Yield/2)^(Days Since Last Payment/182)"
         ws["A9"]  = "P1";                ws["B9"]  = f"PV1 * (1+(Asked Yield+{delta_pct}%)/2)^(Days Since Last Payment/182)"
-        ws["A10"] = "Simulated Return";  ws["B10"] = "(P1- P0 + Coupon*10)/P0"
+        ws["A10"] = "Simulated Return";  ws["B10"] = "-(P1 - P0 + Coupon*10)/P0"
         ws["A11"] = "MACAULAY DURATION"; ws["B11"] = "DURATION(Current Date, Maturity Date, Coupon Rate, Ask Yield, 2)"
         ws["A12"] = "MODIFIED DURATION"; ws["B12"] = "MDURATION(Current Date, Maturity Date, Coupon Rate, Ask Yield, 2)"
-        ws["A13"] = "PVUP";              ws["B13"] = f"PV(Ask Yield+{delta_pct}%/2, Number of Payments Until Maturity, Coupon Payment, 1000)"
-        ws["A14"] = "PVDN";              ws["B14"] = f"PV(Ask Yield-{delta_pct}%/2, Number of Payments Until Maturity, Coupon Payment, 1000)"
+        ws["A13"] = "PVUP";              ws["B13"] = f"PV(Ask Yield+{delta_pct}%, Number of Payments Until Maturity, Coupon Payment, 1000)"
+        ws["A14"] = "PVDN";              ws["B14"] = f"PV(Ask Yield-{delta_pct}%, Number of Payments Until Maturity, Coupon Payment, 1000)"
         ws["A15"] = "PUP";               ws["B15"] = f"PVUP * (1+(Asked Yield+{delta_pct}%)/2)^(Days Since Last Payment/182)"
         ws["A16"] = "PDN";               ws["B16"] = f"PVDN * (1+(Asked Yield-{delta_pct}%)/2)^(Days Since Last Payment/182)"
         ws["A17"] = "EFDURATION";        ws["B17"] = f"(PDN- PUP)/(2*{args.delta}*P0)"
